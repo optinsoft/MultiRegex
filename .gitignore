@@ -29,3 +29,5 @@ native/
 .tmp/
 
 .DS_Store
+
+local.props
