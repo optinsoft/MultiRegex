@@ -45,8 +45,8 @@ internal static unsafe class Native
     [DllImport(Lib)] internal static extern int hs_compile_multi(IntPtr[] expressions, uint[] flags,
         uint[] ids, uint count, uint mode, IntPtr platform, out IntPtr db, out CompileError* error);
     [DllImport(Lib)] internal static extern int hs_alloc_scratch(DatabaseHandle db, ref IntPtr scratch);
-    [DllImport(Lib)] internal static extern int hs_scan(DatabaseHandle db, byte* data, uint length,
-        uint flags, ScratchHandle scratch,
+    [DllImport(Lib)] internal static extern int hs_scan(IntPtr db, byte* data, uint length,
+        uint flags, IntPtr scratch,
         delegate* unmanaged<uint, ulong, ulong, uint, IntPtr, int> onMatch, IntPtr context);
     [DllImport(Lib)] internal static extern int hs_free_database(IntPtr db);
     [DllImport(Lib)] internal static extern int hs_free_scratch(IntPtr scratch);
@@ -59,8 +59,27 @@ internal sealed class DatabaseHandle : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle() => Native.hs_free_database(handle) == 0;
 }
 
+// A scratch holds one reference to the database for its whole life, so scans don't have
+// to update the shared reference counter.
 internal sealed class ScratchHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
-    public ScratchHandle(IntPtr handle) : base(true) => SetHandle(handle);
-    protected override bool ReleaseHandle() => Native.hs_free_scratch(handle) == 0;
+    private readonly DatabaseHandle _database;
+
+    public ScratchHandle(IntPtr handle, DatabaseHandle database) : base(true)
+    {
+        _database = database;
+        bool added = false;
+        database.DangerousAddRef(ref added);
+        Database = database.DangerousGetHandle();
+        SetHandle(handle);
+    }
+
+    public IntPtr Database { get; }
+
+    protected override bool ReleaseHandle()
+    {
+        bool ok = Native.hs_free_scratch(handle) == 0;
+        _database.DangerousRelease();
+        return ok;
+    }
 }

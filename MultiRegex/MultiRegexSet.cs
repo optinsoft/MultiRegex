@@ -61,11 +61,13 @@ public sealed unsafe class MultiRegexSet : IDisposable
 
             fixed (byte* data = buffer)
             {
-                int code = Native.hs_scan(_database, data, (uint)length, 0, scratch,
+                int code = Native.hs_scan(scratch.Database, data, (uint)length, 0,
+                    scratch.DangerousGetHandle(),
                     &OnMatch, GCHandle.ToIntPtr(context));
                 if (code != 0)
                     throw new InvalidOperationException($"hs_scan failed with code {code}.");
             }
+            GC.KeepAlive(this);
             matches.Sort();
             return matches;
         }
@@ -87,7 +89,7 @@ public sealed unsafe class MultiRegexSet : IDisposable
         _disposed = true;
         Interlocked.MemoryBarrier();
         DrainScratches();
-        _database.Dispose(); // SafeHandle delays the release while a native call uses it
+        _database.Dispose(); // freed once every rented scratch is released
     }
 
     private void DrainScratches()
@@ -102,7 +104,7 @@ public sealed unsafe class MultiRegexSet : IDisposable
         int code = Native.hs_alloc_scratch(_database, ref scratch);
         if (code != 0)
             throw new InvalidOperationException($"hs_alloc_scratch failed with code {code}.");
-        return new ScratchHandle(scratch);
+        return new ScratchHandle(scratch, _database);
     }
 
     private static DatabaseHandle Compile(string[] patterns, uint flags)
