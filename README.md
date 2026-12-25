@@ -46,6 +46,28 @@ Compilation errors throw `MultiRegexCompileException` (derived from `ArgumentExc
 
 Vectorscan accepts a large subset of PCRE, but **not** backreferences or lookaround assertions. Such patterns fail to compile unless the `Prefilter` option is used.
 
+## Demo
+
+`MultiRegex.Demo` is a console application that compares `MultiRegexSet` with a loop over .NET `Regex`:
+
+```
+dotnet run -c Release --project MultiRegex.Demo
+```
+
+It covers a growing number of patterns (1 to 5000), one instance shared by many threads, and catastrophic backtracking on `^(a+)+$`.
+
+Sample results (16 logical processors, Release build, no debugger attached), in lines per second:
+
+| Patterns | `Regex` | `Regex` (Compiled) | `MultiRegexSet` |
+|---:|---:|---:|---:|
+| 1 | 10,409,494 | 12,014,374 | 3,340,770 |
+| 10 | 2,130,390 | 1,925,273 | 3,610,160 |
+| 100 | 208,160 | 133,275 | 3,223,689 |
+| 1000 | 17,052 | 7,399 | 2,848,844 |
+| 5000 | 2,982 | — | 2,791,912 |
+
+For a handful of patterns plain `Regex` can be as fast or much faster; the advantage grows with the number of patterns. The results depend on the hardware, the patterns and the input.
+
 ## Native libraries
 
 The package ships prebuilt binaries under `runtimes/<rid>/native/`:
