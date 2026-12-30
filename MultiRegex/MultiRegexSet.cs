@@ -12,9 +12,18 @@ public sealed unsafe class MultiRegexSet : IDisposable
 {
     private const uint SingleMatch = 8, AllowEmpty = 16, Utf8 = 32, BlockMode = 1;
 
+    // Collects the ids of the scan running on this thread: no GCHandle or list per call.
+    [ThreadStatic] private static List<int>? t_matches;
+
     private readonly DatabaseHandle _database;
     // A scratch space serves one scan at a time, so each concurrent scan rents its own.
-    private readonly ConcurrentBag<ScratchHandle> _scratches = new();
+    // Each thread has its own slot, so scans don't write to memory shared with other threads.
+    // The bag is only used when two threads map to the same slot.
+    private const int SlotCount = 256, Stride = 16; // the stride avoids false sharing
+    private readonly ScratchHandle?[] _slots = new ScratchHandle?[(SlotCount + 1) * Stride];
+    private readonly ConcurrentBag<ScratchHandle> _overflow = new();
+
+    private static int Slot => ((Environment.CurrentManagedThreadId & (SlotCount - 1)) + 1) * Stride;
     private volatile bool _disposed;
 
     /// <summary>Compiles the patterns. A pattern's id is its index in the sequence.</summary>
@@ -31,7 +40,7 @@ public sealed unsafe class MultiRegexSet : IDisposable
         _database = Compile(list, (uint)options | SingleMatch | AllowEmpty | Utf8);
         try
         {
-            _scratches.Add(CreateScratch()); // fail early
+            _overflow.Add(CreateScratch()); // fail early
         }
         catch
         {
@@ -51,33 +60,37 @@ public sealed unsafe class MultiRegexSet : IDisposable
 
         var buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(text) + 1);
         ScratchHandle? scratch = null;
-        var matches = new List<int>();
-        var context = GCHandle.Alloc(matches);
+        var matches = t_matches ??= new List<int>();
+        matches.Clear();
         try
         {
             int length = Encoding.UTF8.GetBytes(text, buffer);
-            if (!_scratches.TryTake(out scratch))
+            scratch = Interlocked.Exchange(ref _slots[Slot], null);
+            if (scratch is null && !_overflow.TryTake(out scratch))
                 scratch = CreateScratch();
 
             fixed (byte* data = buffer)
             {
                 int code = Native.hs_scan(scratch.Database, data, (uint)length, 0,
                     scratch.DangerousGetHandle(),
-                    &OnMatch, GCHandle.ToIntPtr(context));
+                    &OnMatch, IntPtr.Zero);
                 if (code != 0)
                     throw new InvalidOperationException($"hs_scan failed with code {code}.");
             }
             GC.KeepAlive(this);
-            matches.Sort();
-            return matches;
+            if (matches.Count == 0)
+                return Array.Empty<int>(); // no allocation
+            var result = matches.ToArray();
+            Array.Sort(result);
+            return result;
         }
         finally
         {
-            context.Free();
             ArrayPool<byte>.Shared.Return(buffer);
             if (scratch is not null)
             {
-                _scratches.Add(scratch);
+                if (Interlocked.CompareExchange(ref _slots[Slot], scratch, null) is not null)
+                    _overflow.Add(scratch);
                 if (_disposed) DrainScratches(); // Dispose ran while we were scanning
             }
         }
@@ -94,7 +107,9 @@ public sealed unsafe class MultiRegexSet : IDisposable
 
     private void DrainScratches()
     {
-        while (_scratches.TryTake(out var scratch))
+        for (int i = 0; i < _slots.Length; i++)
+            Interlocked.Exchange(ref _slots[i], null)?.Dispose();
+        while (_overflow.TryTake(out var scratch))
             scratch.Dispose();
     }
 
@@ -148,7 +163,7 @@ public sealed unsafe class MultiRegexSet : IDisposable
     [UnmanagedCallersOnly]
     private static int OnMatch(uint id, ulong from, ulong to, uint flags, IntPtr context)
     {
-        ((List<int>)GCHandle.FromIntPtr(context).Target!).Add((int)id);
+        t_matches!.Add((int)id); // hs_scan calls back on the scanning thread
         return 0;
     }
 }
